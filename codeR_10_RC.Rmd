@@ -1,0 +1,328 @@
+---
+title: "Analisis Komparatif Estimasi Koefisien Regresi Linear Sederhana Tanpa dan dengan Metode Resampling Jackknife"
+subtitle: "Perjalanan Wisatawan Nusantara di Provinsi Lampung Tahun 2024"
+author: "Kelompok 10 - Komputasi Statistik"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+params:
+  file_csv: "C:/Users/barus/Downloads/Jumlah Perjalanan Wisatawan Nusantara Menurut kab_kota Lampung 2024  (1).csv"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, fig.width = 9, fig.height = 6)
+```
+
+Letakkan CSV BPS di folder yang sama dengan file R Markdown atau ubah parameter `file_csv` pada bagian YAML. Gunakan **Knit** untuk menghasilkan laporan HTML. Paket `rmarkdown` dan `knitr` diperlukan untuk Knit.
+
+Metode utama penelitian adalah Jackknife; OLS digunakan untuk estimasi koefisien pada data lengkap dan setiap iterasi. Tujuannya mengevaluasi kestabilan tren terhadap penghilangan wilayah.
+
+## Import dan validasi data
+
+```{r tahap-1}
+file_csv <- params$file_csv
+if (!file.exists(file_csv)) {
+  kandidat <- list.files(pattern = "^Jumlah Perjalanan Wisatawan.*2024.*[.]csv$", ignore.case = TRUE)
+  if (length(kandidat) > 0) file_csv <- kandidat[1]
+  else stop("Atur params$file_csv ke lokasi CSV BPS yang benar.")
+}
+file_csv <- normalizePath(file_csv, winslash = "/", mustWork = TRUE)
+data <- read.csv(file_csv, skip=3, check.names=FALSE,
+                 stringsAsFactors=FALSE, fileEncoding='UTF-8-BOM')
+bulan <- c('Januari','Februari','Maret','April','Mei','Juni','Juli',
+           'Agustus','September','Oktober','November','Desember')
+stopifnot(ncol(data)==13, identical(names(data)[-1], bulan), nrow(data)==15)
+wilayah <- trimws(data[[1]])
+stopifnot(!anyNA(wilayah), all(nzchar(wilayah)), !anyDuplicated(wilayah))
+M <- as.matrix(data[,bulan]); storage.mode(M) <- 'double'
+stopifnot(all(is.finite(M)), all(M>=0))
+rownames(M) <- wilayah
+n <- nrow(M); waktu <- 1:12
+out <- file.path(dirname(file_csv), 'hasil_regresi_jackknife')
+dir.create(out, showWarnings=FALSE)
+simpan <- function(x,nama) write.csv(x,file.path(out,nama),row.names=FALSE)
+simpan(data,'01_data_bersih.csv')
+```
+
+## Statistik deskriptif
+
+```{r tahap-2}
+deskriptif <- data.frame(Bulan=bulan, Waktu=waktu, Mean=colMeans(M),
+ Median=apply(M,2,median), SD=apply(M,2,sd), Minimum=apply(M,2,min),
+ Maksimum=apply(M,2,max))
+print(deskriptif); simpan(deskriptif,'02_deskriptif.csv')
+deskriptif <- data.frame(
+  Bulan = bulan,
+  Waktu = waktu,
+  Mean = colMeans(M),
+  Median = apply(M, 2, median),
+  Varians = apply(M, 2, var),
+  SD = apply(M, 2, sd),
+  Minimum = apply(M, 2, min),
+  Maksimum = apply(M, 2, max)
+)
+
+print(deskriptif)
+simpan(deskriptif, "02_deskriptif.csv")
+```
+
+## Regresi linear sederhana tanpa Jackknife (pembanding)
+
+```{r tahap-3}
+model_mean <- lm(Mean ~ Waktu, data=deskriptif)
+model_median <- lm(Median ~ Waktu, data=deskriptif)
+models <- list(Mean=model_mean, Median=model_median)
+print(summary(model_mean)); print(summary(model_median))
+fit_stats <- function(m) {
+ s <- summary(m)
+ data.frame(R2=s$r.squared, R2_adjusted=s$adj.r.squared,
+ RMSE=sqrt(mean(residuals(m)^2)), p_tren=s$coefficients[2,4])
+}
+stat_model <- do.call(rbind,lapply(names(models),function(k)
+ data.frame(Model=k,fit_stats(models[[k]]))))
+simpan(stat_model,'03_ringkasan_model.csv')
+print(stat_model)
+
+```
+
+```{r}
+hitung_manual <- function(model, nama) {
+  x <- waktu
+  y <- model.response(model.frame(model))
+
+  data.frame(
+    Model = nama,
+    Jumlah_X = sum(x),
+    Jumlah_X2 = sum(x^2),
+    Jumlah_Y = sum(y),
+    Jumlah_XY = sum(x*y),
+    Rata_X = mean(x),
+    Rata_Y = mean(y),
+    SXX = sum((x-mean(x))^2),
+    SXY = sum((x-mean(x))*(y-mean(y))),
+    SSE = sum(residuals(model)^2),
+    SST = sum((y-mean(y))^2),
+    Varians_Residual = sum(residuals(model)^2) /
+      (length(x)-2)
+  )
+}
+
+manual <- rbind(
+  hitung_manual(model_mean, "Mean"),
+  hitung_manual(model_median, "Median")
+)
+
+print(manual)
+simpan(manual, "03a_perhitungan_manual.csv")
+```
+
+## Diagnostik asumsi
+
+```{r tahap-4}
+# RESET kuadratik, BP studentized, BG lag 1 dihitung dengan base R.
+# Tidak menolak H0 bukan bukti asumsi terpenuhi; hanya 12 bulan.
+diagnostik <- function(m,k) {
+ e <- residuals(m); x <- waktu; f <- fitted(m); N <- length(e)
+ sw <- shapiro.test(e)
+ bp <- N*summary(lm(I(e^2)~x))$r.squared
+ reset <- anova(m,lm(model.response(model.frame(m))~x+I(f^2)))
+ bg <- N*summary(lm(e~x+c(0,head(e,-1))))$r.squared
+ dw <- sum(diff(e)^2)/sum(e^2)
+ data.frame(Model=k,Uji=c('Shapiro-Wilk','Breusch-Pagan studentized',
+ 'RESET kuadratik','Breusch-Godfrey lag 1','Durbin-Watson deskriptif'),
+ Statistik=c(unname(sw$statistic),bp,reset$F[2],bg,dw),
+ p_value=c(sw$p.value,pchisq(bp,1,lower.tail=FALSE),reset$`Pr(>F)`[2],
+ pchisq(bg,1,lower.tail=FALSE),NA))
+}
+uji <- do.call(rbind,lapply(names(models),function(k) diagnostik(models[[k]],k)))
+uji$Keputusan <- ifelse(is.na(uji$p_value),'Deskriptif',ifelse(uji$p_value<.05,'Tolak H0','Tidak menolak H0'))
+print(uji); simpan(uji,'04_uji_asumsi.csv')
+cook <- do.call(rbind,lapply(names(models),function(k) data.frame(Model=k,
+ Bulan=bulan,Cook_D=unname(cooks.distance(models[[k]])),Ambang=4/12)))
+simpan(cook,'05_cooks_distance.csv')
+```
+
+## Regresi linear sederhana dengan Jackknife (metode utama)
+
+Setiap iterasi menghilangkan satu wilayah beserta seluruh 12 bulan.
+
+```{r tahap-5}
+jackknife_regresi <- function(k,statistik,m) {
+ theta <- coef(m)
+ reps <- t(vapply(seq_len(n),function(i) {
+   y <- apply(M[-i,,drop=FALSE],2,statistik)
+   unname(coef(lm(y~waktu)))
+ },numeric(2)))
+ colnames(reps) <- names(theta)
+ rata <- colMeans(reps)
+ bias <- (n-1)*(rata-theta)
+ var_j <- (n-1)/n*colSums(sweep(reps,2,rata,'-')^2)
+ se_j <- sqrt(var_j)
+ tab <- data.frame(Model=k,Parameter=c('Konstanta','Koefisien tren'),
+ OLS=unname(theta),Rata_Jackknife=unname(rata),Bias_Jackknife=unname(bias),
+ Jackknife_Koreksi_Bias=unname(theta-bias),Varians_OLS=unname(diag(vcov(m))),
+ Varians_Jackknife=unname(var_j),SE_OLS=unname(sqrt(diag(vcov(m)))),
+ SE_Jackknife=unname(se_j))
+ delta <- sweep(reps,2,theta,'-')
+ iter <- data.frame(Model=k,Iterasi=seq_len(n),Wilayah_Dihapus=wilayah,
+ Konstanta=reps[,1],Koefisien_Tren=reps[,2],
+ Perubahan_Konstanta=delta[,1],Perubahan_Tren=delta[,2],
+ Sensitivitas_Konstanta=abs(delta[,1]),Sensitivitas_Tren=abs(delta[,2]),
+ Arah_Berubah=sign(reps[,2])!=sign(theta[2]))
+ list(tabel=tab,iterasi=iter,reps=reps)
+}
+j_mean <- jackknife_regresi('Mean',mean,model_mean)
+j_median <- jackknife_regresi('Median',median,model_median)
+perbandingan <- rbind(j_mean$tabel,j_median$tabel)
+iterasi <- rbind(j_mean$iterasi,j_median$iterasi)
+simpan(perbandingan,'06_perbandingan_OLS_Jackknife.csv')
+simpan(iterasi,'07_iterasi_jackknife.csv')
+print(iterasi)
+
+```
+
+```{r}
+iterasi_pertama <- data.frame(
+  Bulan = bulan,
+  Waktu = waktu,
+  Mean = colMeans(M[-1, , drop = FALSE]),
+  Median = apply(M[-1, , drop = FALSE],
+                 2, median)
+)
+
+print(iterasi_pertama)
+
+simpan(
+  iterasi_pertama,
+  "07a_data_iterasi_pertama.csv"
+)
+
+```
+
+## Perbandingan hasil estimasi (BAB IV, 4.6)
+
+```{r perbandingan-koefisien}
+tab_koef <- perbandingan[,c('Model','Parameter','OLS','Rata_Jackknife','Jackknife_Koreksi_Bias')]
+tab_koef$Selisih <- tab_koef$Jackknife_Koreksi_Bias-tab_koef$OLS
+knitr::kable(tab_koef,digits=4,caption='Perbandingan koefisien tanpa dan dengan Jackknife')
+simpan(tab_koef,'06a_koefisien.csv')
+```
+
+```{r perbandingan-bias}
+tab_bias <- perbandingan[,c('Model','Parameter','Bias_Jackknife')]
+knitr::kable(tab_bias,digits=4,caption='Estimasi bias Jackknife')
+simpan(tab_bias,'06b_bias.csv')
+```
+
+```{r perbandingan-varians-se}
+tab_var <- perbandingan[,c('Model','Parameter','Varians_OLS','Varians_Jackknife')]
+tab_se <- perbandingan[,c('Model','Parameter','SE_OLS','SE_Jackknife')]
+knitr::kable(tab_var,digits=4,caption='Perbandingan varians')
+knitr::kable(tab_se,digits=4,caption='Perbandingan galat baku')
+simpan(tab_var,'06c_varians.csv'); simpan(tab_se,'06d_galat_baku.csv')
+```
+
+Galat baku konvensional dan Jackknife wilayah mengukur sumber variasi berbeda; nilai terkecil tidak membuktikan metode lebih baik.
+
+## Evaluasi kestabilan dan sensitivitas wilayah
+
+```{r tahap-6}
+ranking <- do.call(rbind,lapply(split(iterasi,iterasi$Model),function(d)
+ d[order(-d$Sensitivitas_Tren),]))
+simpan(ranking,'08_ranking_sensitivitas.csv')
+ringkasan <- do.call(rbind,lapply(split(iterasi,iterasi$Model),function(d)
+ data.frame(Model=d$Model[1],Wilayah_Paling_Sensitif=d$Wilayah_Dihapus[which.max(d$Sensitivitas_Tren)],
+ Perubahan_Tren_Maksimum=max(d$Sensitivitas_Tren),
+ Tren_Min=min(d$Koefisien_Tren),Tren_Maks=max(d$Koefisien_Tren),
+ Jumlah_Perubahan_Arah=sum(d$Arah_Berubah))))
+print(ringkasan); simpan(ringkasan,'09_ringkasan_sensitivitas.csv')
+print(ranking)
+knitr::kable(ringkasan,digits=4,caption='Kestabilan arah tren dan wilayah paling sensitif')
+```
+
+Jumlah perubahan arah menunjukkan sensitivitas tanda koefisien terhadap penghilangan wilayah, bukan bukti tren signifikan.
+
+```{r}
+iterasi_pertama <- data.frame(
+  Bulan = bulan,
+  Waktu = waktu,
+  Mean = colMeans(M[-1, , drop = FALSE]),
+  Median = apply(M[-1, , drop = FALSE],
+                 2, median)
+)
+
+print(iterasi_pertama)
+
+simpan(
+  iterasi_pertama,
+  "07a_data_iterasi_pertama.csv"
+)
+```
+
+## Visualisasi
+
+```{r tahap-7}
+plotfile <- function(nama,fun,w=1200,h=800) {
+ png(file.path(out,nama),width=w,height=h,res=130)
+ on.exit(dev.off()); fun()
+}
+plotfile('10_mean_median.png',function(){
+ matplot(waktu,deskriptif[,c('Mean','Median')],type='o',pch=c(16,17),lty=1,
+ col=c('steelblue','darkorange'),xaxt='n',xlab='Bulan',ylab='Jumlah perjalanan',
+ main='Mean dan median perjalanan wisatawan 2024')
+ axis(1,waktu,substr(bulan,1,3)); legend('topleft',c('Mean','Median'),col=c('steelblue','darkorange'),lty=1,pch=c(16,17),bty='n')
+})
+for(k in names(models)) {
+ m <- models[[k]]; j <- if(k=='Mean') j_mean else j_median
+ plotfile(paste0('11a_OLS_',k,'.png'),function(){
+  plot(waktu,deskriptif[[k]],pch=19,xaxt='n',xlab='Bulan',ylab='Jumlah perjalanan',main=paste('Regresi tanpa Jackknife:',k)); axis(1,waktu,substr(bulan,1,3)); abline(m,col='steelblue',lwd=2)
+ })
+ plotfile(paste0('11_regresi_',k,'.png'),function(){
+  y <- deskriptif[[k]]; pred <- outer(j$reps[,2],waktu,'*')+j$reps[,1]
+  pred_koreksi <- j$tabel$Jackknife_Koreksi_Bias[1]+j$tabel$Jackknife_Koreksi_Bias[2]*waktu
+  plot(waktu,y,pch=19,xaxt='n',ylim=range(y,pred,fitted(m),pred_koreksi),xlab='Bulan',ylab='Jumlah perjalanan',main=paste('OLS dan iterasi Jackknife:',k))
+  axis(1,waktu,substr(bulan,1,3))
+  for(i in seq_len(n)) lines(waktu,pred[i,],col='grey65')
+  abline(m,col='steelblue',lwd=3); points(waktu,y,pch=19)
+  abline(a=j$tabel$Jackknife_Koreksi_Bias[1],b=j$tabel$Jackknife_Koreksi_Bias[2],col='darkorange',lwd=2,lty=2)
+  legend('topleft',c('OLS','Iterasi Jackknife','Koreksi bias'),col=c('steelblue','grey65','darkorange'),lty=c(1,1,2),bty='n')
+ })
+ plotfile(paste0('12_diagnostik_',k,'.png'),function(){par(mfrow=c(2,2));plot(m)})
+ plotfile(paste0('13_sensitivitas_',k,'.png'),function(){
+  d <- j$iterasi[order(j$iterasi$Sensitivitas_Tren),]; par(mar=c(5,12,4,2))
+  barplot(d$Sensitivitas_Tren,names.arg=d$Wilayah_Dihapus,horiz=TRUE,las=1,col='steelblue',cex.names=.75,xlab='Perubahan absolut koefisien tren',main=paste('Sensitivitas wilayah:',k))
+ })
+}
+plotfile('14_perbandingan_SE.png',function(){
+ a <- t(as.matrix(perbandingan[,c('SE_OLS','SE_Jackknife')]))
+ barplot(a,beside=TRUE,names.arg=paste(perbandingan$Model,c('Konstanta','Tren')),col=c('steelblue','darkorange'),ylab='Galat baku',main='Perbandingan galat baku koefisien',legend.text=c('OLS','Jackknife'),args.legend=list(x='topright',bty='n'))
+})
+```
+
+```{r tampilkan-grafik, echo=FALSE, out.width="95%"}
+knitr::include_graphics(list.files(out, pattern="[.]png$", full.names=TRUE))
+```
+
+## Interpretasi dan kesimpulan
+
+```{r kesimpulan-hasil, results="asis"}
+for(k in names(models)) {
+ d <- ringkasan[ringkasan$Model==k,]; t <- perbandingan[perbandingan$Model==k & perbandingan$Parameter=="Koefisien tren",]
+ cat(sprintf("**Model %s:** tren awal %.2f, tren terkoreksi %.2f, rentang iterasi %.2f sampai %.2f; perubahan arah %d dari %d iterasi. Wilayah paling sensitif: %s.\n\n",k,t$OLS,t$Jackknife_Koreksi_Bias,d$Tren_Min,d$Tren_Maks,d$Jumlah_Perubahan_Arah,n,d$Wilayah_Paling_Sensitif))
+}
+```
+
+Hasil merupakan informasi awal untuk evaluasi data pariwisata, bukan dasar tunggal keputusan anggaran atau prediksi.
+
+## Catatan interpretasi
+
+```{r tahap-8}
+cat('\nOutput tersimpan di:',out,'\n')
+cat('OLS dan Jackknife mengukur sumber variasi berbeda (antarbulan vs penghilangan wilayah).\n')
+cat('SE lebih kecil tidak otomatis lebih baik. Mean memiliki bias Jackknife nol secara aljabar.\n')
+cat('Median tidak mulus: varians Jackknife delete-one dapat tidak stabil.\n')
+cat('Semua 15 wilayah tercakup; hasil Jackknife terutama ukuran sensitivitas, bukan ketidakpastian sampling desain.\n')
+cat('Regresi hanya eksplorasi tren 12 bulan, bukan model prediksi tervalidasi.\n')
+```
